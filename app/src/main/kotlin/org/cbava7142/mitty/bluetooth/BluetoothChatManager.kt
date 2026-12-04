@@ -53,7 +53,8 @@ data class NearbyPeer(
     val model: String,
     val rssi: Int,
     val distanceMeters: Double,
-    val device: BluetoothDevice
+    val device: BluetoothDevice,
+    val isClassic: Boolean = false
 )
 
 interface BluetoothChatListener {
@@ -76,6 +77,7 @@ class BluetoothChatManager(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val io: ExecutorService = Executors.newCachedThreadPool()
     private val peers = ConcurrentHashMap<String, NearbyPeer>()
+    private val classicDevicesByHandle = ConcurrentHashMap<String, BluetoothDevice>()
     private val metadataInFlight = ConcurrentHashMap.newKeySet<String>()
     private val serviceUuid = ParcelUuid(UUID.fromString("0000FE99-0000-1000-8000-00805F9B34FB"))
     private val metadataUuid = UUID.fromString("0000FE9A-0000-1000-8000-00805F9B34FB")
@@ -147,6 +149,7 @@ class BluetoothChatManager(
         }
         try {
             requireBluetoothPermissions()
+            if (adapter?.isDiscovering == true) adapter?.cancelDiscovery()
             val discoveryStarted = adapter?.startDiscovery() == true
             postStatus(
                 if (discoveryStarted) "Classic Bluetooth discovery started."
@@ -168,10 +171,27 @@ class BluetoothChatManager(
                 var pendingConnection: BluetoothSocket? = null
                 try {
                     requireBluetoothPermissions()
-                    val connection = peer.device.createInsecureRfcommSocketToServiceRecord(serviceUuid.uuid)
+                    // Stop discovery before opening RFCOMM socket (required by Android BT stack)
+                    try {
+                        if (scanning) {
+                            scanner?.stopScan(scanCallback)
+                            scanning = false
+                        }
+                        if (adapter?.isDiscovering == true) {
+                            adapter?.cancelDiscovery()
+                        }
+                    } catch (_: Exception) {}
+
+                    // Prefer real Classic BR/EDR BluetoothDevice if discovered for this handle
+                    val targetDevice = if (peer.isClassic) {
+                        peer.device
+                    } else {
+                        classicDevicesByHandle[peer.handle.lowercase()] ?: peer.device
+                    }
+
+                    postStatus("Connecting to ${peer.handle} (${targetDevice.address})...")
+                    val connection = openRfcommWithFallback(targetDevice)
                     pendingConnection = connection
-                    requireBluetoothPermissions()
-                    connection.connect()
                     attachSocket(connection)
                     send(ChatProtocolMessage(MessageType.REQUEST))
                     postStatus("Connection request sent to ${peer.handle}.")
@@ -187,6 +207,26 @@ class BluetoothChatManager(
             }
         } catch (error: Exception) {
             postError(error)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openRfcommWithFallback(device: BluetoothDevice): BluetoothSocket {
+        // Attempt 1: Standard Insecure RFCOMM via Service UUID
+        try {
+            val s1 = device.createInsecureRfcommSocketToServiceRecord(serviceUuid.uuid)
+            s1.connect()
+            return s1
+        } catch (firstError: Exception) {
+            // Attempt 2: Reflection fallback to RFCOMM channel 1 (bypasses slow SDP lookup on MediaTek/Spreadtrum)
+            try {
+                val method = device.javaClass.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
+                val s2 = method.invoke(device, 1) as BluetoothSocket
+                s2.connect()
+                return s2
+            } catch (_: Exception) {
+                throw firstError
+            }
         }
     }
 
@@ -258,6 +298,7 @@ class BluetoothChatManager(
             }
             io.shutdownNow()
             peers.clear()
+            classicDevicesByHandle.clear()
             postMain { listener.onPeersChanged(emptyList()) }
         }
     }
@@ -336,12 +377,14 @@ class BluetoothChatManager(
                 val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
                 val rssi = intent.getShortExtra(BluetoothDevice.EXTRA_RSSI, Short.MIN_VALUE).toInt()
                 if (rssi == Short.MIN_VALUE.toInt()) return
-                val name = device.name
+                val name = device.name?.takeIf(String::isNotBlank) ?: return
+                classicDevicesByHandle[name.lowercase()] = device
                 updatePeer(
                     device = device,
                     rssi = rssi,
-                    handle = name?.takeIf(String::isNotBlank),
-                    model = "Classic Bluetooth"
+                    handle = name,
+                    model = "Classic BT",
+                    isClassic = true
                 )
             } catch (error: Exception) {
                 postError(error)
@@ -456,17 +499,47 @@ class BluetoothChatManager(
         if (notify) postMain { listener.onChatClosed() }
     }
 
-    private fun updatePeer(device: BluetoothDevice, rssi: Int, handle: String? = null, model: String? = null) {
+    @SuppressLint("MissingPermission")
+    private fun updatePeer(
+        device: BluetoothDevice,
+        rssi: Int,
+        handle: String? = null,
+        model: String? = null,
+        isClassic: Boolean = false
+    ) {
         try {
             requireBluetoothPermissions()
-            val previous = peers[device.address]
-            peers[device.address] = NearbyPeer(
-                id = device.address,
-                handle = handle ?: previous?.handle ?: device.name ?: "peer",
-                model = model ?: previous?.model ?: "Unknown device",
+            val resolvedHandle = handle ?: peers[device.address]?.handle ?: device.name ?: "peer"
+            // Deduplicate: merge BLE & Classic entries by handle so user sees one clean entry with Classic device preferred
+            val existingKey = peers.entries.firstOrNull {
+                it.value.handle.equals(resolvedHandle, ignoreCase = true) && resolvedHandle != "peer"
+            }?.key ?: device.address
+
+            val existing = peers[existingKey]
+            val preferredDevice = when {
+                isClassic -> device
+                existing?.isClassic == true -> existing.device
+                else -> classicDevicesByHandle[resolvedHandle.lowercase()] ?: device
+            }
+            val preferredClassic = isClassic || (existing?.isClassic == true) || classicDevicesByHandle.containsKey(resolvedHandle.lowercase())
+            val resolvedModel = when {
+                model != null && model != "Classic BT" && model != "Unknown device" -> model
+                existing != null && existing.model != "Classic BT" && existing.model != "Unknown device" -> existing.model
+                else -> model ?: existing?.model ?: "Unknown device"
+            }
+
+            if (existingKey != device.address && isClassic) {
+                peers.remove(existingKey)
+            }
+
+            peers[if (isClassic) device.address else existingKey] = NearbyPeer(
+                id = if (isClassic) device.address else existingKey,
+                handle = resolvedHandle,
+                model = resolvedModel,
                 rssi = rssi,
                 distanceMeters = DistanceEstimator.meters(rssi),
-                device = device
+                device = preferredDevice,
+                isClassic = preferredClassic
             )
             postMain {
                 listener.onPeersChanged(
