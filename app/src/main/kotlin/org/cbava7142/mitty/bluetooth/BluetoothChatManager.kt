@@ -29,6 +29,9 @@ import android.content.IntentFilter
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import android.os.Build
+import android.Manifest
+import android.content.pm.PackageManager
 import org.cbava7142.mitty.core.ChatProtocol
 import org.cbava7142.mitty.core.ChatProtocolMessage
 import org.cbava7142.mitty.core.DistanceEstimator
@@ -90,99 +93,119 @@ class BluetoothChatManager(
     @SuppressLint("MissingPermission")
     fun start() {
         if (stopped) return
-        val localAdapter = adapter
-        if (localAdapter == null || !localAdapter.isEnabled) {
-            postStatus("Bluetooth is unavailable or turned off.")
-            return
-        }
+        if (!checkBluetoothPermissions()) return
         try {
-            registerClassicDiscoveryReceiver()
-            startGattMetadataServer()
-        } catch (error: SecurityException) {
-            postStatus("Permission missing: ${error.message ?: "Bluetooth permission"}")
-        } catch (error: IOException) {
-            postStatus("GATT metadata service could not start: ${error.message ?: "I/O error"}")
-        }
-        try {
-            advertiser = localAdapter.bluetoothLeAdvertiser
-            startAdvertising(localAdapter)
-        } catch (error: SecurityException) {
-            postStatus("Permission missing: ${error.message ?: "BLUETOOTH_ADVERTISE"}")
-        } catch (error: IOException) {
-            postStatus("BLE advertising unavailable: ${error.message ?: "I/O error"}")
-        }
-        try {
-            startRfcommListener(localAdapter)
-        } catch (error: SecurityException) {
-            postStatus("Permission missing: ${error.message ?: "BLUETOOTH_CONNECT"}")
-        } catch (error: IOException) {
-            postStatus("RFCOMM listener could not start: ${error.message ?: "I/O error"}")
+            val localAdapter = adapter
+            if (localAdapter == null || !localAdapter.isEnabled) {
+                postStatus("Bluetooth is unavailable or turned off.")
+                return
+            }
+            try {
+                registerClassicDiscoveryReceiver()
+                startGattMetadataServer()
+            } catch (error: Exception) {
+                postError(error)
+            }
+            try {
+                advertiser = localAdapter.bluetoothLeAdvertiser
+                startAdvertising(localAdapter)
+            } catch (error: Exception) {
+                postError(error)
+            }
+            try {
+                startRfcommListener(localAdapter)
+            } catch (error: Exception) {
+                postError(error)
+            }
+        } catch (error: Exception) {
+            postError(error)
         }
     }
 
     @SuppressLint("MissingPermission")
     fun scan() {
-        if (stopped) return
-        val localScanner = adapter?.bluetoothLeScanner
-        if (localScanner == null) {
-            postStatus("BLE scanner unavailable; continuing with classic discovery.")
-        } else {
-            try {
-                scanner = localScanner
+        if (stopped || !checkBluetoothPermissions()) return
+        try {
+            val localScanner = adapter?.bluetoothLeScanner
+            if (localScanner == null) {
+                postStatus("BLE scanner unavailable; continuing with classic discovery.")
+            } else {
+                requireBluetoothPermissions()
                 if (scanning) localScanner.stopScan(scanCallback)
+                requireBluetoothPermissions()
                 localScanner.startScan(
                     listOf(ScanFilter.Builder().setServiceUuid(serviceUuid).build()),
                     ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(),
                     scanCallback
                 )
+                scanner = localScanner
                 scanning = true
                 postStatus("Scan started (BLE).")
-            } catch (error: SecurityException) {
-                postStatus("Permission missing: ${error.message ?: "BLUETOOTH_SCAN"}")
             }
+        } catch (error: Exception) {
+            postError(error)
         }
         try {
+            requireBluetoothPermissions()
             val discoveryStarted = adapter?.startDiscovery() == true
-            if (discoveryStarted) {
-                postStatus("Classic Bluetooth discovery started.")
-            } else {
-                postStatus("Classic Bluetooth discovery did not start; BLE scan remains active.")
-            }
-        } catch (error: SecurityException) {
-            postStatus("Permission missing: ${error.message ?: "BLUETOOTH_SCAN"}")
+            postStatus(
+                if (discoveryStarted) "Classic Bluetooth discovery started."
+                else "Classic Bluetooth discovery did not start; BLE scan remains active."
+            )
+        } catch (error: Exception) {
+            postError(error)
         }
     }
 
     @SuppressLint("MissingPermission")
     fun connect(peer: NearbyPeer) {
-        if (stopped || socket != null) {
-            postStatus("End the current chat before connecting to another peer.")
+        if (stopped || socket != null || !checkBluetoothPermissions()) {
+            if (!stopped && socket != null) postStatus("End the current chat before connecting to another peer.")
             return
         }
-        io.execute {
-            try {
-                val connection = peer.device.createInsecureRfcommSocketToServiceRecord(serviceUuid.uuid)
-                connection.connect()
-                attachSocket(connection)
-                send(ChatProtocolMessage(MessageType.REQUEST))
-                postStatus("Connection request sent to ${peer.handle}.")
-            } catch (error: IOException) {
-                postStatus("Could not connect to ${peer.handle}: ${error.message ?: "connection failed"}")
-                closeChat(notify = false)
-            } catch (error: SecurityException) {
-                postStatus("Bluetooth connection permission is required: ${error.message ?: "permission denied"}")
+        try {
+            io.execute {
+                var pendingConnection: BluetoothSocket? = null
+                try {
+                    requireBluetoothPermissions()
+                    val connection = peer.device.createInsecureRfcommSocketToServiceRecord(serviceUuid.uuid)
+                    pendingConnection = connection
+                    requireBluetoothPermissions()
+                    connection.connect()
+                    attachSocket(connection)
+                    send(ChatProtocolMessage(MessageType.REQUEST))
+                    postStatus("Connection request sent to ${peer.handle}.")
+                } catch (error: Exception) {
+                    postError(error)
+                    try {
+                        if (checkBluetoothPermissions()) pendingConnection?.close()
+                    } catch (closeError: Exception) {
+                        postError(closeError)
+                    }
+                    closeChat(notify = false)
+                }
             }
+        } catch (error: Exception) {
+            postError(error)
         }
     }
 
     fun acceptRequest() {
-        send(ChatProtocolMessage(MessageType.ACCEPT))
-        postMain { listener.onConnected() }
+        try {
+            send(ChatProtocolMessage(MessageType.ACCEPT))
+            postMain { listener.onConnected() }
+        } catch (error: Exception) {
+            postError(error)
+        }
     }
 
     fun rejectRequest() {
-        send(ChatProtocolMessage(MessageType.DECLINE))
-        closeChat(notify = true)
+        try {
+            send(ChatProtocolMessage(MessageType.DECLINE))
+            closeChat(notify = true)
+        } catch (error: Exception) {
+            postError(error)
+        }
     }
 
     fun sendText(text: String) {
@@ -197,26 +220,42 @@ class BluetoothChatManager(
     fun stop() {
         if (stopped) return
         stopped = true
-        closeChat(notify = false)
+        val permissionsAvailable = checkBluetoothPermissions()
+        if (permissionsAvailable) closeChat(notify = false)
         try {
+            if (!permissionsAvailable) return
+            requireBluetoothPermissions()
             if (scanning) scanner?.stopScan(scanCallback)
             scanning = false
+            requireBluetoothPermissions()
             advertiser?.stopAdvertising(advertiseCallback)
+            requireBluetoothPermissions()
             adapter?.cancelDiscovery()
+            requireBluetoothPermissions()
             serverSocket?.close()
+            requireBluetoothPermissions()
             gattServer?.close()
             if (receiverRegistered) {
                 appContext.unregisterReceiver(classicDiscoveryReceiver)
                 receiverRegistered = false
             }
-            previousAdapterName?.let { adapter?.name = it }
-        } catch (error: SecurityException) {
-            postStatus("Permission missing: ${error.message ?: "BLUETOOTH_CONNECT"}")
-        } catch (_: IOException) {
-            postStatus("Bluetooth listener closed with an I/O error.")
+            previousAdapterName?.let {
+                requireBluetoothPermissions()
+                adapter?.name = it
+            }
+        } catch (error: Exception) {
+            postError(error)
         } finally {
             serverSocket = null
             gattServer = null
+            if (receiverRegistered) {
+                try {
+                    appContext.unregisterReceiver(classicDiscoveryReceiver)
+                    receiverRegistered = false
+                } catch (error: Exception) {
+                    postError(error)
+                }
+            }
             io.shutdownNow()
             peers.clear()
             postMain { listener.onPeersChanged(emptyList()) }
@@ -225,6 +264,7 @@ class BluetoothChatManager(
 
     @SuppressLint("MissingPermission")
     private fun startGattMetadataServer() {
+        requireBluetoothPermissions()
         gattServer = bluetoothManager?.openGattServer(appContext, gattCallback)
             ?: throw IOException("Could not open the Bluetooth GATT server.")
         val service = BluetoothGattService(serviceUuid.uuid, BluetoothGattService.SERVICE_TYPE_PRIMARY)
@@ -234,6 +274,7 @@ class BluetoothChatManager(
             BluetoothGattCharacteristic.PERMISSION_READ
         )
         service.addCharacteristic(metadata)
+        requireBluetoothPermissions()
         if (gattServer?.addService(service) != true) {
             throw IOException("Could not register the MI-TTY metadata service.")
         }
@@ -241,17 +282,20 @@ class BluetoothChatManager(
 
     @SuppressLint("MissingPermission")
     private fun startAdvertising(localAdapter: BluetoothAdapter) {
+        requireBluetoothPermissions()
         val localAdvertiser: BluetoothLeAdvertiser = advertiser
             ?: throw IOException("Bluetooth LE advertising is unavailable.")
         previousAdapterName = localAdapter.name
         val shortHandle = handle.trim().take(MAX_ADVERTISED_HANDLE_LENGTH)
         if (shortHandle.isNotEmpty()) {
             try {
+                requireBluetoothPermissions()
                 localAdapter.name = shortHandle
-            } catch (error: SecurityException) {
-                postStatus("Short-handle scan response unavailable: ${error.message ?: "Bluetooth name permission denied"}")
+            } catch (error: Exception) {
+                postError(error)
             }
         }
+        requireBluetoothPermissions()
         localAdvertiser.startAdvertising(
             AdvertiseSettings.Builder()
                 .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
@@ -272,6 +316,7 @@ class BluetoothChatManager(
 
     @SuppressLint("MissingPermission")
     private fun registerClassicDiscoveryReceiver() {
+        requireBluetoothPermissions()
         if (receiverRegistered) return
         ContextCompat.registerReceiver(
             appContext,
@@ -286,10 +331,11 @@ class BluetoothChatManager(
         @SuppressLint("MissingPermission")
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action != BluetoothDevice.ACTION_FOUND) return
-            val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
-            val rssi = intent.getShortExtra(BluetoothDevice.EXTRA_RSSI, Short.MIN_VALUE).toInt()
-            if (rssi == Short.MIN_VALUE.toInt()) return
             try {
+                requireBluetoothPermissions()
+                val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
+                val rssi = intent.getShortExtra(BluetoothDevice.EXTRA_RSSI, Short.MIN_VALUE).toInt()
+                if (rssi == Short.MIN_VALUE.toInt()) return
                 val name = device.name
                 updatePeer(
                     device = device,
@@ -297,27 +343,29 @@ class BluetoothChatManager(
                     handle = name?.takeIf(String::isNotBlank),
                     model = "Classic Bluetooth"
                 )
-            } catch (error: SecurityException) {
-                postStatus("Permission missing: ${error.message ?: "BLUETOOTH_CONNECT"}")
+            } catch (error: Exception) {
+                postError(error)
             }
         }
     }
 
     @SuppressLint("MissingPermission")
     private fun startRfcommListener(localAdapter: BluetoothAdapter) {
+        requireBluetoothPermissions()
         val listenerSocket = localAdapter.listenUsingInsecureRfcommWithServiceRecord("MI-TTY", serviceUuid.uuid)
         serverSocket = listenerSocket
         io.execute {
             while (!stopped) {
                 try {
+                    requireBluetoothPermissions()
                     val candidate = listenerSocket.accept()
                     if (socket == null) {
                         attachSocket(candidate)
                     } else {
                         candidate.close()
                     }
-                } catch (error: IOException) {
-                    if (!stopped) postStatus("RFCOMM listener stopped: ${error.message ?: "I/O error"}")
+                } catch (error: Exception) {
+                    if (!stopped) postError(error)
                     break
                 }
             }
@@ -325,21 +373,34 @@ class BluetoothChatManager(
     }
 
     private fun attachSocket(connection: BluetoothSocket) {
-        synchronized(this) {
-            if (stopped || socket != null) {
-                connection.close()
-                return
+        try {
+            requireBluetoothPermissions()
+            synchronized(this) {
+                if (stopped || socket != null) {
+                    connection.close()
+                    return
+                }
+                socket = connection
+                writer = PrintWriter(connection.outputStream.bufferedWriter(), true)
             }
-            socket = connection
-            writer = PrintWriter(connection.outputStream.bufferedWriter(), true)
+            io.execute { readMessages(connection) }
+        } catch (error: Exception) {
+            postError(error)
+            try {
+                if (checkBluetoothPermissions()) connection.close()
+            } catch (closeError: Exception) {
+                postError(closeError)
+            }
         }
-        io.execute { readMessages(connection) }
     }
 
     private fun readMessages(connection: BluetoothSocket) {
         try {
+            requireBluetoothPermissions()
             val reader = BufferedReader(InputStreamReader(connection.inputStream, Charsets.UTF_8))
-            while (!stopped && connection.isConnected) {
+            while (!stopped) {
+                requireBluetoothPermissions()
+                if (!connection.isConnected) break
                 val line = reader.readLine() ?: break
                 val message = ChatProtocol.decode(line)
                 when (message.type) {
@@ -352,55 +413,68 @@ class BluetoothChatManager(
                     MessageType.MSG -> postMain { listener.onMessage(message.text) }
                 }
             }
-        } catch (error: IOException) {
-            if (!stopped) postStatus("Chat connection ended: ${error.message ?: "I/O error"}")
-        } catch (error: IllegalArgumentException) {
-            postStatus("Received an invalid chat message: ${error.message ?: "invalid data"}")
+        } catch (error: Exception) {
+            if (!stopped) postError(error)
         } finally {
             closeChat(notify = true)
         }
     }
 
     private fun send(message: ChatProtocolMessage) {
-        synchronized(this) {
-            val activeWriter = writer
-            if (activeWriter == null || activeWriter.checkError()) {
-                postStatus("There is no active Bluetooth chat connection.")
-                return
+        try {
+            requireBluetoothPermissions()
+            synchronized(this) {
+                val activeWriter = writer
+                if (activeWriter == null || activeWriter.checkError()) {
+                    postStatus("There is no active Bluetooth chat connection.")
+                    return
+                }
+                activeWriter.println(ChatProtocol.encode(message))
+                if (activeWriter.checkError()) postStatus("Could not send the Bluetooth chat message.")
             }
-            activeWriter.println(ChatProtocol.encode(message))
-            if (activeWriter.checkError()) postStatus("Could not send the Bluetooth chat message.")
+        } catch (error: Exception) {
+            postError(error)
         }
     }
 
     private fun closeChat(notify: Boolean, sendBye: Boolean = false) {
-        synchronized(this) {
-            if (sendBye) writer?.println(ChatProtocol.encode(ChatProtocolMessage(MessageType.BYE)))
-            try {
+        try {
+            requireBluetoothPermissions()
+            synchronized(this) {
+                if (sendBye) writer?.println(ChatProtocol.encode(ChatProtocolMessage(MessageType.BYE)))
                 socket?.close()
-            } catch (_: IOException) {
-                postStatus("Bluetooth chat socket closed with an I/O error.")
+                socket = null
+                writer = null
             }
-            socket = null
-            writer = null
+        } catch (error: Exception) {
+            postError(error)
+            synchronized(this) {
+                socket = null
+                writer = null
+            }
         }
         if (notify) postMain { listener.onChatClosed() }
     }
 
     private fun updatePeer(device: BluetoothDevice, rssi: Int, handle: String? = null, model: String? = null) {
-        val previous = peers[device.address]
-        peers[device.address] = NearbyPeer(
-            id = device.address,
-            handle = handle ?: previous?.handle ?: device.name ?: "peer",
-            model = model ?: previous?.model ?: "Unknown device",
-            rssi = rssi,
-            distanceMeters = DistanceEstimator.meters(rssi),
-            device = device
-        )
-        postMain {
-            listener.onPeersChanged(
-                peers.values.sortedBy { it.distanceMeters }
+        try {
+            requireBluetoothPermissions()
+            val previous = peers[device.address]
+            peers[device.address] = NearbyPeer(
+                id = device.address,
+                handle = handle ?: previous?.handle ?: device.name ?: "peer",
+                model = model ?: previous?.model ?: "Unknown device",
+                rssi = rssi,
+                distanceMeters = DistanceEstimator.meters(rssi),
+                device = device
             )
+            postMain {
+                listener.onPeersChanged(
+                    peers.values.sortedBy { it.distanceMeters }
+                )
+            }
+        } catch (error: Exception) {
+            postError(error)
         }
     }
 
@@ -411,9 +485,14 @@ class BluetoothChatManager(
     private val scanCallback = object : ScanCallback() {
         @SuppressLint("MissingPermission")
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            updatePeer(result.device, result.rssi)
-            if (metadataInFlight.add(result.device.address)) {
-                result.device.connectGatt(appContext, false, metadataGattCallback(result.device, result.rssi))
+            try {
+                requireBluetoothPermissions()
+                updatePeer(result.device, result.rssi)
+                if (metadataInFlight.add(result.device.address)) {
+                    result.device.connectGatt(appContext, false, metadataGattCallback(result.device, result.rssi))
+                }
+            } catch (error: Exception) {
+                postError(error)
             }
         }
 
@@ -427,22 +506,32 @@ class BluetoothChatManager(
         object : BluetoothGattCallback() {
             @SuppressLint("MissingPermission")
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-                if (newState == BluetoothProfile.STATE_CONNECTED) {
-                    gatt.discoverServices()
-                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                    metadataInFlight.remove(device.address)
-                    gatt.close()
+                try {
+                    requireBluetoothPermissions()
+                    if (newState == BluetoothProfile.STATE_CONNECTED) {
+                        gatt.discoverServices()
+                    } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                        metadataInFlight.remove(device.address)
+                        gatt.close()
+                    }
+                } catch (error: Exception) {
+                    postError(error)
                 }
             }
 
             @SuppressLint("MissingPermission")
             override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-                val characteristic = gatt.getService(serviceUuid.uuid)?.getCharacteristic(metadataUuid)
-                if (status == BluetoothGatt.GATT_SUCCESS && characteristic != null) {
-                    gatt.readCharacteristic(characteristic)
-                } else {
-                    metadataInFlight.remove(device.address)
-                    gatt.disconnect()
+                try {
+                    requireBluetoothPermissions()
+                    val characteristic = gatt.getService(serviceUuid.uuid)?.getCharacteristic(metadataUuid)
+                    if (status == BluetoothGatt.GATT_SUCCESS && characteristic != null) {
+                        gatt.readCharacteristic(characteristic)
+                    } else {
+                        metadataInFlight.remove(device.address)
+                        gatt.disconnect()
+                    }
+                } catch (error: Exception) {
+                    postError(error)
                 }
             }
 
@@ -452,16 +541,18 @@ class BluetoothChatManager(
                 characteristic: BluetoothGattCharacteristic,
                 status: Int
             ) {
-                if (status == BluetoothGatt.GATT_SUCCESS) {
-                    try {
+                try {
+                    requireBluetoothPermissions()
+                    if (status == BluetoothGatt.GATT_SUCCESS) {
                         val metadata = JSONObject(String(characteristic.value ?: byteArrayOf(), Charsets.UTF_8))
                         updatePeer(device, rssi, metadata.optString("handle", "peer"), metadata.optString("model", "Unknown device"))
-                    } catch (error: org.json.JSONException) {
-                        postStatus("Peer metadata could not be decoded: ${error.message ?: "invalid data"}")
                     }
+                    metadataInFlight.remove(device.address)
+                    gatt.disconnect()
+                } catch (error: Exception) {
+                    postError(error)
+                    metadataInFlight.remove(device.address)
                 }
-                metadataInFlight.remove(device.address)
-                gatt.disconnect()
             }
         }
 
@@ -472,17 +563,22 @@ class BluetoothChatManager(
             offset: Int,
             characteristic: BluetoothGattCharacteristic
         ) {
-            if (characteristic.uuid != metadataUuid) {
-                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, offset, null)
-                return
+            try {
+                requireBluetoothPermissions()
+                if (characteristic.uuid != metadataUuid) {
+                    gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, offset, null)
+                    return
+                }
+                val data = JSONObject()
+                    .put("handle", handle)
+                    .put("model", android.os.Build.MODEL)
+                    .toString()
+                    .toByteArray(Charsets.UTF_8)
+                val response = if (offset in 0..data.size) data.copyOfRange(offset, data.size) else byteArrayOf()
+                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, response)
+            } catch (error: Exception) {
+                postError(error)
             }
-            val data = JSONObject()
-                .put("handle", handle)
-                .put("model", android.os.Build.MODEL)
-                .toString()
-                .toByteArray(Charsets.UTF_8)
-            val response = if (offset in 0..data.size) data.copyOfRange(offset, data.size) else byteArrayOf()
-            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, response)
         }
     }
 
@@ -502,6 +598,40 @@ class BluetoothChatManager(
     }
 
     private fun postStatus(text: String) = postMain { listener.onStatus("[BT] $text") }
+
+    private fun checkBluetoothPermissions(): Boolean {
+        val required = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            listOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_ADVERTISE,
+                Manifest.permission.BLUETOOTH_CONNECT
+            )
+        } else {
+            listOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        return try {
+            val missing = required.filter {
+                ContextCompat.checkSelfPermission(appContext, it) != PackageManager.PERMISSION_GRANTED
+            }
+            if (missing.isNotEmpty()) {
+                postStatus("Permission missing: ${missing.joinToString { it.substringAfterLast('.') }}")
+                false
+            } else true
+        } catch (error: Exception) {
+            postError(error)
+            false
+        }
+    }
+
+    private fun requireBluetoothPermissions() {
+        if (!checkBluetoothPermissions()) {
+            throw SecurityException("Required Bluetooth permission is missing.")
+        }
+    }
+
+    private fun postError(error: Exception) = postMain {
+        listener.onStatus("[ERROR] ${error.message ?: error.javaClass.simpleName}")
+    }
 
     companion object {
         private const val MAX_ADVERTISED_HANDLE_LENGTH = 8

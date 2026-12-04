@@ -35,6 +35,7 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,6 +80,7 @@ fun MiTtyApp(
     onCommand: (String) -> Unit,
     onPrivacyAccept: () -> Unit,
     onSaveHandle: (String) -> Unit,
+    onTerminalReady: () -> Unit,
     onUnlockRetry: () -> Unit,
     onThemeToggle: () -> Unit,
     onLockToggle: (Boolean) -> Unit,
@@ -141,6 +143,7 @@ fun MiTtyApp(
                         terminalLines = terminalLines,
                         peers = peers,
                         messages = messages,
+                        onTerminalReady = onTerminalReady,
                         incomingRequest = incomingRequest,
                         connected = connected,
                         onCommand = onCommand,
@@ -332,6 +335,7 @@ private fun TerminalScreen(
     terminalLines: List<String>,
     peers: List<NearbyPeer>,
     messages: List<ChatLine>,
+    onTerminalReady: () -> Unit,
     incomingRequest: Boolean,
     connected: Boolean,
     onCommand: (String) -> Unit,
@@ -341,6 +345,9 @@ private fun TerminalScreen(
     onEndChat: () -> Unit
 ) {
     var command by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        onTerminalReady()
+    }
     Column(
         Modifier
             .fillMaxSize()
