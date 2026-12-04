@@ -2,17 +2,13 @@ package org.cbava7142.mitty
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.Context
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
-import android.app.Activity
 import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.runtime.mutableStateListOf
@@ -59,58 +55,6 @@ class MainActivity : FragmentActivity() {
     private val terminalLines = mutableStateListOf("[MI-TTY] Ready.")
     private val messageStore = VolatileMessageStore()
     private var bluetoothChat: BluetoothChatManager? = null
-    private val bluetoothPermissionRequest = registerForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { _ ->
-        try {
-            val missing = requiredBluetoothPermissions().filter {
-                ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-            }
-            if (missing.isNotEmpty()) {
-                reportBluetooth("Permission missing: ${missing.joinToString { it.substringAfterLast('.') }}")
-                scanRequested = false
-            } else if (locationServicesAvailable()) {
-                bluetoothChat?.stop()
-                bluetoothChat = null
-                if (ensureBluetoothStarted() && scanRequested) requestDiscoverability()
-            } else {
-                scanRequested = false
-            }
-        } catch (error: Exception) {
-            reportError(error)
-            scanRequested = false
-        }
-    }
-    private val bluetoothEnableRequest = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        try {
-            if (result.resultCode == Activity.RESULT_OK) {
-                bluetoothChat?.stop()
-                bluetoothChat = null
-                if (ensureBluetoothStarted() && scanRequested) requestDiscoverability()
-            } else {
-                reportBluetooth("Bluetooth enable request was declined.")
-                scanRequested = false
-            }
-        } catch (error: Exception) {
-            reportError(error)
-            scanRequested = false
-        }
-    }
-    private val discoverabilityRequest = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        try {
-            if (result.resultCode == Activity.RESULT_CANCELED) {
-                reportBluetooth("Discoverability was declined; attempting discovery anyway.")
-            }
-            scanRequested = false
-            bluetoothChat?.scan()
-        } catch (error: Exception) {
-            reportError(error)
-        }
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -143,6 +87,9 @@ class MainActivity : FragmentActivity() {
                 onPrivacyAccept = ::acceptPrivacyPolicy,
                 onSaveHandle = ::saveHandle,
                 onTerminalReady = ::onTerminalScreenReady,
+                onBluetoothPermissionResult = ::onBluetoothPermissionResult,
+                onBluetoothEnableResult = ::onBluetoothEnableResult,
+                onDiscoverabilityResult = ::onDiscoverabilityResult,
                 onUnlockRetry = ::lockAndPrompt,
                 onThemeToggle = ::toggleTheme,
                 onLockToggle = ::toggleLock,
@@ -209,9 +156,58 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun onTerminalScreenReady() {
+    private fun onTerminalScreenReady(launchers: BluetoothLaunchers) {
         try {
-            ensureBluetoothStarted()
+            ensureBluetoothStarted(launchers)
+        } catch (error: Exception) {
+            reportError(error)
+        }
+    }
+
+    private fun onBluetoothPermissionResult(launchers: BluetoothLaunchers) {
+        try {
+            val missing = requiredBluetoothPermissions().filter {
+                ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+            }
+            if (missing.isNotEmpty()) {
+                reportBluetooth("Permission missing: ${missing.joinToString { it.substringAfterLast('.') }}")
+                scanRequested = false
+            } else if (locationServicesAvailable()) {
+                bluetoothChat?.stop()
+                bluetoothChat = null
+                if (ensureBluetoothStarted(launchers) && scanRequested) requestDiscoverability(launchers)
+            } else {
+                scanRequested = false
+            }
+        } catch (error: Exception) {
+            reportError(error)
+            scanRequested = false
+        }
+    }
+
+    private fun onBluetoothEnableResult(enabled: Boolean, launchers: BluetoothLaunchers) {
+        try {
+            if (enabled) {
+                bluetoothChat?.stop()
+                bluetoothChat = null
+                if (ensureBluetoothStarted(launchers) && scanRequested) requestDiscoverability(launchers)
+            } else {
+                reportBluetooth("Bluetooth enable request was declined.")
+                scanRequested = false
+            }
+        } catch (error: Exception) {
+            reportError(error)
+            scanRequested = false
+        }
+    }
+
+    private fun onDiscoverabilityResult(accepted: Boolean, launchers: BluetoothLaunchers) {
+        try {
+            if (!accepted) {
+                reportBluetooth("Discoverability was declined; attempting discovery anyway.")
+            }
+            scanRequested = false
+            bluetoothChat?.scan()
         } catch (error: Exception) {
             reportError(error)
         }
@@ -286,18 +282,18 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun runCommand(input: String) {
+    private fun runCommand(input: String, launchers: BluetoothLaunchers) {
         val command = CommandParser.parse(input)
         when (command.name) {
             "accept" -> if (!privacyAccepted) acceptPrivacyPolicy() else acceptRequest()
-            "scan" -> requestScan()
+            "scan" -> requestScan(launchers)
             "connect" -> {
                 val index = command.argument.toIntOrNull()
                 val peer = index?.let { peers.getOrNull(it - 1) }
                 if (peer == null) {
                     statusText = "Peer not found. Use connect 01 for the first peer."
                 } else {
-                    connectToPeer(peer)
+                    connectToPeer(peer, launchers)
                 }
             }
             "reject" -> rejectRequest()
@@ -356,8 +352,8 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun connectToPeer(peer: NearbyPeer) {
-        if (ensureBluetoothStarted()) bluetoothChat?.connect(peer)
+    private fun connectToPeer(peer: NearbyPeer, launchers: BluetoothLaunchers) {
+        if (ensureBluetoothStarted(launchers)) bluetoothChat?.connect(peer)
     }
 
     private fun acceptRequest() {
@@ -389,7 +385,7 @@ class MainActivity : FragmentActivity() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun ensureBluetoothStarted(): Boolean {
+    private fun ensureBluetoothStarted(launchers: BluetoothLaunchers): Boolean {
         if (localHandle.isBlank() || !privacyAccepted) return false
         val permissions = requiredBluetoothPermissions()
         val missing = permissions.filter {
@@ -398,7 +394,7 @@ class MainActivity : FragmentActivity() {
         if (missing.isNotEmpty()) {
             reportBluetooth("Permission missing: ${missing.joinToString { it.substringAfterLast('.') }}")
             try {
-                bluetoothPermissionRequest.launch(missing.toTypedArray())
+                launchers.launchPermissionRequest(missing.toTypedArray())
             } catch (error: Exception) {
                 reportError(error)
             }
@@ -413,7 +409,7 @@ class MainActivity : FragmentActivity() {
             }
             if (!adapter.isEnabled) {
                 reportBluetooth("Bluetooth is OFF; requesting enable.")
-                bluetoothEnableRequest.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+                launchers.requestEnableBluetooth()
                 return false
             }
             if (bluetoothChat == null) {
@@ -430,13 +426,13 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun requestScan() {
+    private fun requestScan(launchers: BluetoothLaunchers) {
         scanRequested = true
-        if (ensureBluetoothStarted()) requestDiscoverability()
+        if (ensureBluetoothStarted(launchers)) requestDiscoverability(launchers)
     }
 
     @SuppressLint("MissingPermission")
-    private fun requestDiscoverability() {
+    private fun requestDiscoverability(launchers: BluetoothLaunchers) {
         try {
             val missing = requiredBluetoothPermissions().filter {
                 ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
@@ -452,9 +448,7 @@ class MainActivity : FragmentActivity() {
                 scanRequested = false
                 return
             }
-            discoverabilityRequest.launch(
-                Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
-            )
+            launchers.requestDiscoverability()
         } catch (error: Exception) {
             reportError(error)
             scanRequested = false

@@ -1,5 +1,10 @@
 package org.cbava7142.mitty
 
+import android.app.Activity
+import android.bluetooth.BluetoothAdapter
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -42,6 +47,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -63,6 +69,16 @@ private val LightBackground = Color(0xFFF5F7F2)
 private val LightGreen = Color(0xFF006B1B)
 private val LightText = Color(0xFF111827)
 
+data class BluetoothLaunchers(
+    val launchPermissionRequest: (Array<String>) -> Unit,
+    val requestEnableBluetooth: () -> Unit,
+    val requestDiscoverability: () -> Unit
+)
+
+private class BluetoothLauncherHolder {
+    lateinit var launchers: BluetoothLaunchers
+}
+
 @Composable
 fun MiTtyApp(
     darkTheme: Boolean,
@@ -77,18 +93,48 @@ fun MiTtyApp(
     messages: List<ChatLine>,
     incomingRequest: Boolean,
     connected: Boolean,
-    onCommand: (String) -> Unit,
+    onCommand: (String, BluetoothLaunchers) -> Unit,
     onPrivacyAccept: () -> Unit,
     onSaveHandle: (String) -> Unit,
-    onTerminalReady: () -> Unit,
+    onTerminalReady: (BluetoothLaunchers) -> Unit,
+    onBluetoothPermissionResult: (BluetoothLaunchers) -> Unit,
+    onBluetoothEnableResult: (Boolean, BluetoothLaunchers) -> Unit,
+    onDiscoverabilityResult: (Boolean, BluetoothLaunchers) -> Unit,
     onUnlockRetry: () -> Unit,
     onThemeToggle: () -> Unit,
     onLockToggle: (Boolean) -> Unit,
-    onPeerClick: (NearbyPeer) -> Unit,
+    onPeerClick: (NearbyPeer, BluetoothLaunchers) -> Unit,
     onAcceptRequest: () -> Unit,
     onRejectRequest: () -> Unit,
     onEndChat: () -> Unit
 ) {
+    val context = LocalContext.current
+    val launcherHolder = remember { BluetoothLauncherHolder() }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { onBluetoothPermissionResult(launcherHolder.launchers) }
+    val enableBluetoothLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        onBluetoothEnableResult(result.resultCode == Activity.RESULT_OK, launcherHolder.launchers)
+    }
+    val discoverabilityLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        onDiscoverabilityResult(result.resultCode != Activity.RESULT_CANCELED, launcherHolder.launchers)
+    }
+    val launchers = remember(permissionLauncher, enableBluetoothLauncher, discoverabilityLauncher, context) {
+        BluetoothLaunchers(
+            launchPermissionRequest = { permissionLauncher.launch(it) },
+            requestEnableBluetooth = {
+                enableBluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+            },
+            requestDiscoverability = {
+                discoverabilityLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE))
+            }
+        )
+    }
+    launcherHolder.launchers = launchers
     val background = if (darkTheme) DarkBackground else LightBackground
     val foreground = if (darkTheme) TerminalGreen else LightGreen
     val secondary = if (darkTheme) TerminalCyan else LightText
@@ -127,13 +173,13 @@ fun MiTtyApp(
                     isLocked -> LockedScreen(statusText, onUnlockRetry)
                     !privacyAccepted -> PrivacyScreen(
                         onAccept = onPrivacyAccept,
-                        onCommand = onCommand,
+                        onCommand = { command -> onCommand(command, launchers) },
                         statusText = statusText
                     )
                     localHandle.isBlank() -> HandleSetupScreen(
                         deviceModel = deviceModel,
                         onSave = onSaveHandle,
-                        onCommand = onCommand,
+                        onCommand = { command -> onCommand(command, launchers) },
                         statusText = statusText
                     )
                     else -> TerminalScreen(
@@ -143,11 +189,11 @@ fun MiTtyApp(
                         terminalLines = terminalLines,
                         peers = peers,
                         messages = messages,
-                        onTerminalReady = onTerminalReady,
+                        onTerminalReady = { onTerminalReady(launchers) },
                         incomingRequest = incomingRequest,
                         connected = connected,
-                        onCommand = onCommand,
-                        onPeerClick = onPeerClick,
+                        onCommand = { command -> onCommand(command, launchers) },
+                        onPeerClick = { peer -> onPeerClick(peer, launchers) },
                         onAcceptRequest = onAcceptRequest,
                         onRejectRequest = onRejectRequest,
                         onEndChat = onEndChat
