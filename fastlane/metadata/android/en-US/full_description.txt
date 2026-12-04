@@ -1,0 +1,11 @@
+MI-TTY is a terminal-style Android app for discovering nearby devices and chatting directly over Bluetooth.
+
+Features:
+• Discover nearby MI-TTY peers over Bluetooth LE.
+• Review a peer's local handle and device model before connecting.
+• Send and receive chat messages over insecure RFCOMM.
+• Choose dark or light terminal colors.
+• Optional biometric app lock with device credential fallback.
+• Local handle and app preferences stored on-device.
+
+Chat messages are held only in app memory and cleared when a chat ends or the activity is destroyed. No internet permission, cloud service, account, analytics, or message database is used. RSSI-based distance is approximate. Bluetooth discovery may expose a rotating device address.
