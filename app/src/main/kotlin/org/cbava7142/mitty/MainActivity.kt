@@ -2,18 +2,23 @@ package org.cbava7142.mitty
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
+import android.app.Activity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
-import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
@@ -49,10 +54,49 @@ class MainActivity : FragmentActivity() {
     private var incomingRequest by mutableStateOf(false)
     private var connected by mutableStateOf(false)
     private var statusText by mutableStateOf("Terminal ready.")
+    private var scanRequested = false
     private val peers = mutableStateListOf<NearbyPeer>()
     private val terminalLines = mutableStateListOf("[MI-TTY] Ready.")
     private val messageStore = VolatileMessageStore()
     private var bluetoothChat: BluetoothChatManager? = null
+    private val bluetoothPermissionRequest = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        val missing = requiredBluetoothPermissions().filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty()) {
+            reportBluetooth("Permission missing: ${missing.joinToString { it.substringAfterLast('.') }}")
+            scanRequested = false
+        } else if (locationServicesAvailable()) {
+            bluetoothChat?.stop()
+            bluetoothChat = null
+            if (ensureBluetoothStarted() && scanRequested) requestDiscoverability()
+        } else {
+            scanRequested = false
+        }
+    }
+    private val bluetoothEnableRequest = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            bluetoothChat?.stop()
+            bluetoothChat = null
+            if (ensureBluetoothStarted() && scanRequested) requestDiscoverability()
+        } else {
+            reportBluetooth("Bluetooth enable request was declined.")
+            scanRequested = false
+        }
+    }
+    private val discoverabilityRequest = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_CANCELED) {
+            reportBluetooth("Discoverability was declined; attempting discovery anyway.")
+        }
+        scanRequested = false
+        bluetoothChat?.scan()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -221,9 +265,7 @@ class MainActivity : FragmentActivity() {
         val command = CommandParser.parse(input)
         when (command.name) {
             "accept" -> if (!privacyAccepted) acceptPrivacyPolicy() else acceptRequest()
-            "scan" -> {
-                if (ensureBluetoothStarted()) bluetoothChat?.scan()
-            }
+            "scan" -> requestScan()
             "connect" -> {
                 val index = command.argument.toIntOrNull()
                 val peer = index?.let { peers.getOrNull(it - 1) }
@@ -324,28 +366,34 @@ class MainActivity : FragmentActivity() {
     @SuppressLint("MissingPermission")
     private fun ensureBluetoothStarted(): Boolean {
         if (localHandle.isBlank() || !privacyAccepted) return false
-        val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            arrayOf(
-                Manifest.permission.BLUETOOTH_SCAN,
-                Manifest.permission.BLUETOOTH_CONNECT,
-                Manifest.permission.BLUETOOTH_ADVERTISE
-            )
-        } else {
-            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
-        }
+        val permissions = requiredBluetoothPermissions()
         val missing = permissions.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
         if (missing.isNotEmpty()) {
-            ActivityCompat.requestPermissions(this, missing.toTypedArray(), REQUEST_BLUETOOTH_PERMISSIONS)
-            statusText = "Allow nearby-device permissions to advertise and scan."
+            reportBluetooth("Permission missing: ${missing.joinToString { it.substringAfterLast('.') }}")
+            bluetoothPermissionRequest.launch(missing.toTypedArray())
+            return false
+        }
+        if (!locationServicesAvailable()) return false
+        val adapter = getSystemService(BluetoothManager::class.java)?.adapter
+        if (adapter == null) {
+            reportBluetooth("Bluetooth is unavailable on this device.")
+            return false
+        }
+        if (!adapter.isEnabled) {
+            reportBluetooth("Bluetooth is OFF; requesting enable.")
+            try {
+                bluetoothEnableRequest.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+            } catch (error: SecurityException) {
+                reportBluetooth("Permission missing: ${error.message ?: "BLUETOOTH_CONNECT"}")
+                scanRequested = false
+            }
             return false
         }
         if (bluetoothChat == null) {
-            val adapter = getSystemService(android.bluetooth.BluetoothManager::class.java)?.adapter
-            if (adapter == null || !packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE)) {
-                statusText = "This device does not support Bluetooth LE."
-                return false
+            if (!packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE)) {
+                reportBluetooth("Bluetooth LE is unavailable; classic discovery can still be used.")
             }
             bluetoothChat = BluetoothChatManager(this, localHandle, bluetoothListener)
             bluetoothChat?.start()
@@ -353,19 +401,57 @@ class MainActivity : FragmentActivity() {
         return true
     }
 
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String>,
-        grantResults: IntArray
-    ) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQUEST_BLUETOOTH_PERMISSIONS) {
-            if (grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
-                ensureBluetoothStarted()
-            } else {
-                statusText = "Nearby-device permission denied; Bluetooth discovery is unavailable."
-            }
+    private fun requestScan() {
+        scanRequested = true
+        if (ensureBluetoothStarted()) requestDiscoverability()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun requestDiscoverability() {
+        val adapter = getSystemService(BluetoothManager::class.java)?.adapter
+        if (adapter == null || !adapter.isEnabled) {
+            reportBluetooth("Bluetooth is OFF; turn it on before scanning.")
+            scanRequested = false
+            return
         }
+        try {
+            discoverabilityRequest.launch(
+                Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
+            )
+        } catch (error: SecurityException) {
+            reportBluetooth("Permission missing: ${error.message ?: "BLUETOOTH_ADVERTISE"}")
+            scanRequested = false
+        }
+    }
+
+    private fun requiredBluetoothPermissions(): Array<String> =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            arrayOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_ADVERTISE,
+                Manifest.permission.BLUETOOTH_CONNECT
+            )
+        } else {
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+
+    private fun locationServicesAvailable(): Boolean {
+        if (Build.VERSION.SDK_INT > Build.VERSION_CODES.R) return true
+        val locationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        val enabled = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            locationManager?.isLocationEnabled == true
+        } else {
+            locationManager?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true ||
+                locationManager?.isProviderEnabled(LocationManager.NETWORK_PROVIDER) == true
+        }
+        if (!enabled) reportBluetooth("Location service is OFF.")
+        return enabled
+    }
+
+    private fun reportBluetooth(message: String) {
+        val line = if (message.startsWith("[BT]")) message else "[BT] $message"
+        statusText = line
+        addTerminalLine(line)
     }
 
     private val bluetoothListener = object : BluetoothChatListener {
@@ -398,10 +484,7 @@ class MainActivity : FragmentActivity() {
 
         override fun onStatus(text: String) {
             statusText = text
+            if (text.startsWith("[BT]")) addTerminalLine(text)
         }
-    }
-
-    companion object {
-        private const val REQUEST_BLUETOOTH_PERMISSIONS = 42
     }
 }

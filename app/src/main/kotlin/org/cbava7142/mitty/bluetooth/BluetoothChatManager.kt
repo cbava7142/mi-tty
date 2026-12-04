@@ -22,7 +22,10 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
@@ -39,6 +42,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import androidx.core.content.ContextCompat
 
 data class NearbyPeer(
     val id: String,
@@ -80,6 +84,8 @@ class BluetoothChatManager(
     private var gattServer: BluetoothGattServer? = null
     private var advertiser: BluetoothLeAdvertiser? = null
     private var scanner: BluetoothLeScanner? = null
+    private var previousAdapterName: String? = null
+    private var receiverRegistered = false
 
     @SuppressLint("MissingPermission")
     fun start() {
@@ -90,15 +96,27 @@ class BluetoothChatManager(
             return
         }
         try {
+            registerClassicDiscoveryReceiver()
             startGattMetadataServer()
-            advertiser = localAdapter.bluetoothLeAdvertiser
-            startAdvertising()
-            startRfcommListener(localAdapter)
-            scan()
         } catch (error: SecurityException) {
-            postStatus("Bluetooth permission is required: ${error.message ?: "permission denied"}")
+            postStatus("Permission missing: ${error.message ?: "Bluetooth permission"}")
         } catch (error: IOException) {
-            postStatus("Bluetooth could not start: ${error.message ?: "I/O error"}")
+            postStatus("GATT metadata service could not start: ${error.message ?: "I/O error"}")
+        }
+        try {
+            advertiser = localAdapter.bluetoothLeAdvertiser
+            startAdvertising(localAdapter)
+        } catch (error: SecurityException) {
+            postStatus("Permission missing: ${error.message ?: "BLUETOOTH_ADVERTISE"}")
+        } catch (error: IOException) {
+            postStatus("BLE advertising unavailable: ${error.message ?: "I/O error"}")
+        }
+        try {
+            startRfcommListener(localAdapter)
+        } catch (error: SecurityException) {
+            postStatus("Permission missing: ${error.message ?: "BLUETOOTH_CONNECT"}")
+        } catch (error: IOException) {
+            postStatus("RFCOMM listener could not start: ${error.message ?: "I/O error"}")
         }
     }
 
@@ -107,21 +125,31 @@ class BluetoothChatManager(
         if (stopped) return
         val localScanner = adapter?.bluetoothLeScanner
         if (localScanner == null) {
-            postStatus("Bluetooth LE scanning is unavailable.")
-            return
+            postStatus("BLE scanner unavailable; continuing with classic discovery.")
+        } else {
+            try {
+                scanner = localScanner
+                if (scanning) localScanner.stopScan(scanCallback)
+                localScanner.startScan(
+                    listOf(ScanFilter.Builder().setServiceUuid(serviceUuid).build()),
+                    ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(),
+                    scanCallback
+                )
+                scanning = true
+                postStatus("Scan started (BLE).")
+            } catch (error: SecurityException) {
+                postStatus("Permission missing: ${error.message ?: "BLUETOOTH_SCAN"}")
+            }
         }
         try {
-            scanner = localScanner
-            if (scanning) localScanner.stopScan(scanCallback)
-            localScanner.startScan(
-                listOf(ScanFilter.Builder().setServiceUuid(serviceUuid).build()),
-                ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(),
-                scanCallback
-            )
-            scanning = true
-            postStatus("Scanning for nearby MI-TTY terminals…")
+            val discoveryStarted = adapter?.startDiscovery() == true
+            if (discoveryStarted) {
+                postStatus("Classic Bluetooth discovery started.")
+            } else {
+                postStatus("Classic Bluetooth discovery did not start; BLE scan remains active.")
+            }
         } catch (error: SecurityException) {
-            postStatus("Bluetooth scan permission is required: ${error.message ?: "permission denied"}")
+            postStatus("Permission missing: ${error.message ?: "BLUETOOTH_SCAN"}")
         }
     }
 
@@ -174,10 +202,16 @@ class BluetoothChatManager(
             if (scanning) scanner?.stopScan(scanCallback)
             scanning = false
             advertiser?.stopAdvertising(advertiseCallback)
+            adapter?.cancelDiscovery()
             serverSocket?.close()
             gattServer?.close()
+            if (receiverRegistered) {
+                appContext.unregisterReceiver(classicDiscoveryReceiver)
+                receiverRegistered = false
+            }
+            previousAdapterName?.let { adapter?.name = it }
         } catch (error: SecurityException) {
-            postStatus("Bluetooth shutdown permission is required: ${error.message ?: "permission denied"}")
+            postStatus("Permission missing: ${error.message ?: "BLUETOOTH_CONNECT"}")
         } catch (_: IOException) {
             postStatus("Bluetooth listener closed with an I/O error.")
         } finally {
@@ -206,9 +240,18 @@ class BluetoothChatManager(
     }
 
     @SuppressLint("MissingPermission")
-    private fun startAdvertising() {
+    private fun startAdvertising(localAdapter: BluetoothAdapter) {
         val localAdvertiser: BluetoothLeAdvertiser = advertiser
             ?: throw IOException("Bluetooth LE advertising is unavailable.")
+        previousAdapterName = localAdapter.name
+        val shortHandle = handle.trim().take(MAX_ADVERTISED_HANDLE_LENGTH)
+        if (shortHandle.isNotEmpty()) {
+            try {
+                localAdapter.name = shortHandle
+            } catch (error: SecurityException) {
+                postStatus("Short-handle scan response unavailable: ${error.message ?: "Bluetooth name permission denied"}")
+            }
+        }
         localAdvertiser.startAdvertising(
             AdvertiseSettings.Builder()
                 .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
@@ -217,9 +260,47 @@ class BluetoothChatManager(
                 .build(),
             AdvertiseData.Builder()
                 .addServiceUuid(serviceUuid)
+                .setIncludeDeviceName(false)
+                .setIncludeTxPowerLevel(false)
+                .build(),
+            AdvertiseData.Builder()
+                .setIncludeDeviceName(true)
                 .build(),
             advertiseCallback
         )
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun registerClassicDiscoveryReceiver() {
+        if (receiverRegistered) return
+        ContextCompat.registerReceiver(
+            appContext,
+            classicDiscoveryReceiver,
+            IntentFilter(BluetoothDevice.ACTION_FOUND),
+            ContextCompat.RECEIVER_EXPORTED
+        )
+        receiverRegistered = true
+    }
+
+    private val classicDiscoveryReceiver = object : BroadcastReceiver() {
+        @SuppressLint("MissingPermission")
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != BluetoothDevice.ACTION_FOUND) return
+            val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
+            val rssi = intent.getShortExtra(BluetoothDevice.EXTRA_RSSI, Short.MIN_VALUE).toInt()
+            if (rssi == Short.MIN_VALUE.toInt()) return
+            try {
+                val name = device.name
+                updatePeer(
+                    device = device,
+                    rssi = rssi,
+                    handle = name?.takeIf(String::isNotBlank),
+                    model = "Classic Bluetooth"
+                )
+            } catch (error: SecurityException) {
+                postStatus("Permission missing: ${error.message ?: "BLUETOOTH_CONNECT"}")
+            }
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -323,8 +404,6 @@ class BluetoothChatManager(
         }
     }
 
-    private fun postStatus(text: String) = postMain { listener.onStatus(text) }
-
     private fun postMain(action: () -> Unit) {
         mainHandler.post(action)
     }
@@ -408,8 +487,23 @@ class BluetoothChatManager(
     }
 
     private val advertiseCallback = object : AdvertiseCallback() {
-        override fun onStartFailure(errorCode: Int) {
-            postStatus("Bluetooth advertising failed (code $errorCode).")
+        override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
+            postStatus("Advertising started.")
         }
+
+        override fun onStartFailure(errorCode: Int) {
+            val reason = if (errorCode == ADVERTISE_FAILED_DATA_TOO_LARGE) {
+                "advertisement data too large"
+            } else {
+                "advertiser error"
+            }
+            postStatus("Advertising failed: $reason (code $errorCode).")
+        }
+    }
+
+    private fun postStatus(text: String) = postMain { listener.onStatus("[BT] $text") }
+
+    companion object {
+        private const val MAX_ADVERTISED_HANDLE_LENGTH = 8
     }
 }
