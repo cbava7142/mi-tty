@@ -35,6 +35,7 @@ import org.cbava7142.mitty.core.DistanceEstimator
 import org.cbava7142.mitty.core.MessageType
 import org.json.JSONObject
 import java.io.IOException
+import java.util.ArrayDeque
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -79,6 +80,10 @@ class BluetoothChatManager(
     @Volatile private var clientChatChar: BluetoothGattCharacteristic? = null
     @Volatile private var serverPeerDevice: BluetoothDevice? = null
     @Volatile private var serverChatChar: BluetoothGattCharacteristic? = null
+
+    private val rxBuffer = StringBuilder()
+    private val txQueue = ArrayDeque<ByteArray>()
+    private var txInFlight = false
 
     private var gattServer: BluetoothGattServer? = null
     private var advertiser: BluetoothLeAdvertiser? = null
@@ -142,6 +147,7 @@ class BluetoothChatManager(
                 scanner?.stopScan(scanCallback)
                 scanning = false
             }
+            resetBuffers()
             postStatus("Opening BLE GATT session with ${peer.handle}...")
             clientGatt = peer.device.connectGatt(
                 appContext,
@@ -249,23 +255,70 @@ class BluetoothChatManager(
         )
     }
 
-    @SuppressLint("MissingPermission")
+    private fun resetBuffers() {
+        synchronized(txQueue) {
+            txQueue.clear()
+            txInFlight = false
+        }
+        synchronized(rxBuffer) {
+            rxBuffer.clear()
+        }
+    }
+
     private fun send(message: ChatProtocolMessage) {
         try {
             requireBluetoothPermissions()
-            val payload = ChatProtocol.encode(message).toByteArray(Charsets.UTF_8)
+            if (clientGatt == null && serverPeerDevice == null) {
+                postStatus("No active BLE chat session.")
+                return
+            }
+            val framed = (ChatProtocol.encode(message) + "\n").toByteArray(Charsets.UTF_8)
+            synchronized(txQueue) {
+                var offset = 0
+                while (offset < framed.size) {
+                    val end = minOf(offset + CHUNK_SIZE, framed.size)
+                    txQueue.addLast(framed.copyOfRange(offset, end))
+                    offset = end
+                }
+                if (!txInFlight) {
+                    drainTxQueue()
+                }
+            }
+        } catch (error: Exception) {
+            postError(error)
+        }
+    }
 
+    @SuppressLint("MissingPermission")
+    private fun drainTxQueue() {
+        val chunk = synchronized(txQueue) {
+            if (txQueue.isEmpty()) {
+                txInFlight = false
+                return
+            }
+            txInFlight = true
+            txQueue.removeFirst()
+        }
+
+        try {
             val gatt = clientGatt
             val cChar = clientChatChar
             if (gatt != null && cChar != null) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    gatt.writeCharacteristic(cChar, payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+                val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    gatt.writeCharacteristic(
+                        cChar,
+                        chunk,
+                        BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                    ) == BluetoothGatt.GATT_SUCCESS
                 } else {
                     @Suppress("DEPRECATION")
-                    cChar.value = payload
+                    cChar.value = chunk
                     cChar.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                     @Suppress("DEPRECATION")
                     gatt.writeCharacteristic(cChar)
+                }
+                if (!ok) {
+                    mainHandler.postDelayed({ drainTxQueue() }, 30)
                 }
                 return
             }
@@ -274,19 +327,23 @@ class BluetoothChatManager(
             val sChar = serverChatChar
             val srv = gattServer
             if (peerDev != null && sChar != null && srv != null) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    srv.notifyCharacteristicChanged(peerDev, sChar, false, payload)
+                val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    srv.notifyCharacteristicChanged(peerDev, sChar, false, chunk) == BluetoothGatt.GATT_SUCCESS
                 } else {
                     @Suppress("DEPRECATION")
-                    sChar.value = payload
+                    sChar.value = chunk
                     @Suppress("DEPRECATION")
                     srv.notifyCharacteristicChanged(peerDev, sChar, false)
+                }
+                if (!ok) {
+                    mainHandler.postDelayed({ drainTxQueue() }, 30)
                 }
                 return
             }
 
-            postStatus("No active BLE chat session.")
+            resetBuffers()
         } catch (error: Exception) {
+            resetBuffers()
             postError(error)
         }
     }
@@ -296,6 +353,7 @@ class BluetoothChatManager(
         try {
             if (sendBye) send(ChatProtocolMessage(MessageType.BYE))
         } catch (_: Exception) {}
+        resetBuffers()
         try {
             clientGatt?.disconnect()
             clientGatt?.close()
@@ -304,6 +362,24 @@ class BluetoothChatManager(
         clientChatChar = null
         serverPeerDevice = null
         if (notify) postMain { listener.onChatClosed() }
+    }
+
+    private fun onBytesReceived(bytes: ByteArray) {
+        val part = String(bytes, Charsets.UTF_8)
+        val completedLines = mutableListOf<String>()
+        synchronized(rxBuffer) {
+            rxBuffer.append(part)
+            while (true) {
+                val nl = rxBuffer.indexOf("\n")
+                if (nl == -1) break
+                val line = rxBuffer.substring(0, nl).trim()
+                rxBuffer.delete(0, nl + 1)
+                if (line.isNotEmpty()) completedLines.add(line)
+            }
+        }
+        for (line in completedLines) {
+            handleIncomingPayload(line)
+        }
     }
 
     private fun handleIncomingPayload(raw: String) {
@@ -325,22 +401,13 @@ class BluetoothChatManager(
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             try {
                 if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                    gatt.requestMtu(247)
+                    gatt.discoverServices()
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     closeChat(notify = true)
                 }
             } catch (error: Exception) {
                 postError(error)
                 closeChat(notify = true)
-            }
-        }
-
-        @SuppressLint("MissingPermission")
-        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-            try {
-                gatt.discoverServices()
-            } catch (error: Exception) {
-                postError(error)
             }
         }
 
@@ -379,26 +446,36 @@ class BluetoothChatManager(
             postStatus("Connection request sent to $peerHandle.")
         }
 
+        override fun onCharacteristicWrite(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int
+        ) {
+            drainTxQueue()
+        }
+
         override fun onCharacteristicChanged(
             gatt: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
-            handleIncomingPayload(String(value, Charsets.UTF_8))
+            onBytesReceived(value)
         }
 
         @Deprecated("Deprecated in API 33")
         override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
             @Suppress("DEPRECATION")
             val bytes = characteristic.value ?: return
-            handleIncomingPayload(String(bytes, Charsets.UTF_8))
+            onBytesReceived(bytes)
         }
     }
 
     private val gattServerCallback = object : BluetoothGattServerCallback() {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
-            if (newState == BluetoothProfile.STATE_DISCONNECTED && serverPeerDevice?.address == device.address) {
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                serverPeerDevice = device
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED && serverPeerDevice?.address == device.address) {
                 closeChat(notify = true)
             }
         }
@@ -437,6 +514,7 @@ class BluetoothChatManager(
             offset: Int,
             value: ByteArray
         ) {
+            serverPeerDevice = device
             if (responseNeeded) {
                 gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
             }
@@ -458,11 +536,15 @@ class BluetoothChatManager(
                 }
                 if (characteristic.uuid == chatTxUuid) {
                     serverPeerDevice = device
-                    handleIncomingPayload(String(value, Charsets.UTF_8))
+                    onBytesReceived(value)
                 }
             } catch (error: Exception) {
                 postError(error)
             }
+        }
+
+        override fun onNotificationSent(device: BluetoothDevice, status: Int) {
+            drainTxQueue()
         }
     }
 
@@ -611,5 +693,9 @@ class BluetoothChatManager(
 
     private fun postError(error: Exception) = postMain {
         listener.onStatus("[ERROR] ${error.message ?: error.javaClass.simpleName}")
+    }
+
+    companion object {
+        private const val CHUNK_SIZE = 18
     }
 }
