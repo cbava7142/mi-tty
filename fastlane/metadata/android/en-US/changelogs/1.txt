@@ -1,0 +1,1 @@
+Initial release of MI-TTY: 100% offline, RAM-only BLE peer-to-peer terminal chat with live RSSI radar and biometric lock.
