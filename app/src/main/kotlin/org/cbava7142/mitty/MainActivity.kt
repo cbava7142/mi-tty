@@ -514,7 +514,10 @@ class MainActivity : FragmentActivity() {
         }
 
         override fun onMessage(text: String) {
+            connected = true
+            incomingRequest = false
             messageStore.add("peer", text)
+            statusText = "New message received."
         }
 
         override fun onChatClosed() {

@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -417,19 +418,33 @@ private fun TerminalScreen(
         }
         SonarView(peers.size, Modifier.fillMaxWidth().height(104.dp))
         PeerTable(peers = peers, onPeerClick = onPeerClick, modifier = Modifier.weight(0.9f))
-        Text("[RAM CHAT]", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+        Text("[RAM CHAT] (${messages.size} msgs)", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+        val chatListState = rememberLazyListState()
+        LaunchedEffect(messages.size, terminalLines.size) {
+            val total = messages.size + terminalLines.size
+            if (total > 0) {
+                chatListState.scrollToItem(total - 1)
+            }
+        }
         LazyColumn(
+            state = chatListState,
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(0.75f)
+                .weight(0.85f)
                 .border(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f), RoundedCornerShape(4.dp))
                 .padding(8.dp)
         ) {
-            itemsIndexed(messages) { _, message ->
-                Text("${message.sender}> ${message.text}", fontFamily = FontFamily.Monospace, fontSize = 12.sp)
-            }
             itemsIndexed(terminalLines) { _, line ->
-                Text(line, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = MaterialTheme.colorScheme.secondary)
+                Text(line, fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.75f))
+            }
+            itemsIndexed(messages) { _, message ->
+                Text(
+                    "${message.sender}> ${message.text}",
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
             }
         }
         CommandInput(
