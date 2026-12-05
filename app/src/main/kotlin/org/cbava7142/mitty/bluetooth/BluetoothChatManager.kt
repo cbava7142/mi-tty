@@ -84,6 +84,16 @@ class BluetoothChatManager(
     private val rxBuffer = StringBuilder()
     private val txQueue = ArrayDeque<ByteArray>()
     private var txInFlight = false
+    private val txWatchdog = Runnable {
+        synchronized(txQueue) {
+            if (txInFlight) {
+                txInFlight = false
+                if (txQueue.isNotEmpty()) {
+                    drainTxQueue()
+                }
+            }
+        }
+    }
 
     private var gattServer: BluetoothGattServer? = null
     private var advertiser: BluetoothLeAdvertiser? = null
@@ -99,7 +109,7 @@ class BluetoothChatManager(
                 postStatus("Bluetooth is unavailable or turned off.")
                 return
             }
-            startGattServer()
+            if (gattServer == null) startGattServer()
             advertiser = localAdapter.bluetoothLeAdvertiser
             if (advertiser != null) {
                 startAdvertising()
@@ -136,13 +146,12 @@ class BluetoothChatManager(
 
     @SuppressLint("MissingPermission")
     fun connect(peer: NearbyPeer) {
-        if (stopped || clientGatt != null || serverPeerDevice != null || !checkBluetoothPermissions()) {
-            if (!stopped && (clientGatt != null || serverPeerDevice != null)) {
-                postStatus("End the current chat before connecting to another peer.")
-            }
-            return
-        }
+        if (stopped || !checkBluetoothPermissions()) return
         try {
+            // Reset any stale previous session before opening a fresh GATT connection
+            if (clientGatt != null || serverPeerDevice != null) {
+                closeChat(notify = false, sendBye = false)
+            }
             if (scanning) {
                 scanner?.stopScan(scanCallback)
                 scanning = false
@@ -256,6 +265,7 @@ class BluetoothChatManager(
     }
 
     private fun resetBuffers() {
+        mainHandler.removeCallbacks(txWatchdog)
         synchronized(txQueue) {
             txQueue.clear()
             txInFlight = false
@@ -269,7 +279,7 @@ class BluetoothChatManager(
         try {
             requireBluetoothPermissions()
             if (clientGatt == null && serverPeerDevice == null) {
-                postStatus("No active BLE chat session.")
+                postStatus("No active BLE chat session. Run connect 01 first.")
                 return
             }
             val framed = (ChatProtocol.encode(message) + "\n").toByteArray(Charsets.UTF_8)
@@ -294,11 +304,15 @@ class BluetoothChatManager(
         val chunk = synchronized(txQueue) {
             if (txQueue.isEmpty()) {
                 txInFlight = false
+                mainHandler.removeCallbacks(txWatchdog)
                 return
             }
             txInFlight = true
             txQueue.removeFirst()
         }
+
+        mainHandler.removeCallbacks(txWatchdog)
+        mainHandler.postDelayed(txWatchdog, 1500)
 
         try {
             val gatt = clientGatt
@@ -318,7 +332,11 @@ class BluetoothChatManager(
                     gatt.writeCharacteristic(cChar)
                 }
                 if (!ok) {
-                    mainHandler.postDelayed({ drainTxQueue() }, 30)
+                    synchronized(txQueue) {
+                        txQueue.addFirst(chunk)
+                        txInFlight = false
+                    }
+                    mainHandler.postDelayed({ drainTxQueue() }, 40)
                 }
                 return
             }
@@ -336,12 +354,18 @@ class BluetoothChatManager(
                     srv.notifyCharacteristicChanged(peerDev, sChar, false)
                 }
                 if (!ok) {
-                    mainHandler.postDelayed({ drainTxQueue() }, 30)
+                    synchronized(txQueue) {
+                        txQueue.addFirst(chunk)
+                        txInFlight = false
+                    }
+                    mainHandler.postDelayed({ drainTxQueue() }, 40)
                 }
                 return
             }
 
             resetBuffers()
+            postStatus("BLE session lost. Reconnect to continue.")
+            postMain { listener.onChatClosed() }
         } catch (error: Exception) {
             resetBuffers()
             postError(error)
@@ -403,7 +427,11 @@ class BluetoothChatManager(
                 if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                     gatt.discoverServices()
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                    closeChat(notify = true)
+                    if (clientGatt == gatt) {
+                        closeChat(notify = true)
+                    } else {
+                        gatt.close()
+                    }
                 }
             } catch (error: Exception) {
                 postError(error)
@@ -451,6 +479,7 @@ class BluetoothChatManager(
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
+            mainHandler.removeCallbacks(txWatchdog)
             drainTxQueue()
         }
 
@@ -544,6 +573,7 @@ class BluetoothChatManager(
         }
 
         override fun onNotificationSent(device: BluetoothDevice, status: Int) {
+            mainHandler.removeCallbacks(txWatchdog)
             drainTxQueue()
         }
     }
