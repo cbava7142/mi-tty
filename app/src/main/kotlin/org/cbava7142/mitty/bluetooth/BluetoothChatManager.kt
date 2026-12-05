@@ -80,6 +80,8 @@ class BluetoothChatManager(
     @Volatile private var clientChatChar: BluetoothGattCharacteristic? = null
     @Volatile private var serverPeerDevice: BluetoothDevice? = null
     @Volatile private var serverChatChar: BluetoothGattCharacteristic? = null
+    @Volatile private var subscribedClient: BluetoothDevice? = null
+    @Volatile private var negotiatedMtu = CHUNK_SIZE
 
     private val rxBuffer = StringBuilder()
     private val txQueue = ArrayDeque<ByteArray>()
@@ -283,10 +285,12 @@ class BluetoothChatManager(
                 return
             }
             val framed = (ChatProtocol.encode(message) + "\n").toByteArray(Charsets.UTF_8)
+            postStatus("TX ${framed.size}B (mtu=${negotiatedMtu})")
             synchronized(txQueue) {
                 var offset = 0
                 while (offset < framed.size) {
-                    val end = minOf(offset + CHUNK_SIZE, framed.size)
+                    val step = negotiatedMtu.coerceAtLeast(CHUNK_SIZE)
+                    val end = minOf(offset + step, framed.size)
                     txQueue.addLast(framed.copyOfRange(offset, end))
                     offset = end
                 }
@@ -341,7 +345,7 @@ class BluetoothChatManager(
                 return
             }
 
-            val peerDev = serverPeerDevice
+            val peerDev = subscribedClient ?: serverPeerDevice
             val sChar = serverChatChar
             val srv = gattServer
             if (peerDev != null && sChar != null && srv != null) {
@@ -385,10 +389,13 @@ class BluetoothChatManager(
         clientGatt = null
         clientChatChar = null
         serverPeerDevice = null
+        subscribedClient = null
+        negotiatedMtu = CHUNK_SIZE
         if (notify) postMain { listener.onChatClosed() }
     }
 
     private fun onBytesReceived(bytes: ByteArray) {
+        postStatus("RX ${bytes.size}B")
         val part = String(bytes, Charsets.UTF_8)
         val completedLines = mutableListOf<String>()
         synchronized(rxBuffer) {
@@ -425,7 +432,9 @@ class BluetoothChatManager(
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             try {
                 if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                    gatt.discoverServices()
+                    if (!gatt.requestMtu(247)) {
+                        gatt.discoverServices()
+                    }
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     if (clientGatt == gatt) {
                         closeChat(notify = true)
@@ -437,6 +446,15 @@ class BluetoothChatManager(
                 postError(error)
                 closeChat(notify = true)
             }
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            if (status == BluetoothGatt.GATT_SUCCESS && mtu > 23) {
+                negotiatedMtu = (mtu - 5).coerceAtMost(240)
+            }
+            postStatus("MTU negotiated: ${negotiatedMtu}B")
+            gatt.discoverServices()
         }
 
         @SuppressLint("MissingPermission")
@@ -543,7 +561,11 @@ class BluetoothChatManager(
             offset: Int,
             value: ByteArray
         ) {
-            serverPeerDevice = device
+            if (descriptor.uuid == cccdUuid) {
+                subscribedClient = device
+                serverPeerDevice = device
+                postStatus("Peer subscribed for chat (${device.address})")
+            }
             if (responseNeeded) {
                 gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
             }
